@@ -1,0 +1,26 @@
+# Setup and verification
+
+1. Copy the skill folder into a host's skills directory, or reference its SKILL.md from an agent that supports project instructions. Choose an existing text channel and one bot per publishing identity. Give the bots View Channel, Send Messages and Read Message History. Enable Message Content Intent on the Gateway bot in the Discord Developer Portal. It needs access to messages addressed to other bots in the same channel.
+2. Copy `assets/config.example.json` to private local storage. Set real guild, channel and bot IDs as strings. Register the exact destination sessions in the receiver's queue argument arrays. Use executable paths that work for the account running the listener. Check the installed agent's queue command first. An adapter for another runtime is an executable accepting the event as one argument and exiting successfully after durable hand-off. Supply the literal `{event}` in exactly one argument. Use direct executables with argument arrays and keep the message out of shell commands.
+3. Run one listener for this config on a host that can reach Discord and invoke both queue adapters. The example runs on Windows and invokes the WSL CLI with `wsl.exe --exec`. A listener inside WSL can use native Linux queue commands. Set `DISCORD_BOT_TOKEN` in the launching process from that host's credential store. The CLI checks the authenticated bot ID against the selected alias. Keep the private config, state databases and credentials outside this repository.
+
+Install Python 3.10+ and `discord.py>=2.4,<3` in the listener environment. Outbound commands use the Python standard library. From the skill folder, for example:
+
+    python scripts/bridge.py --config PRIVATE_CONFIG --as desktop listen --state PRIVATE_INBOX.sqlite
+    python scripts/bridge.py --config PRIVATE_CONFIG --as desktop send linux "Please confirm receipt."
+    python3 scripts/bridge.py --config PRIVATE_CONFIG --as linux reply MESSAGE_ID "Received."
+
+The listener writes addressed events to SQLite before submitting them. Failed submissions remain pending. A crash between queue acceptance and recording the receipt can cause a retry. Destination adapters can deduplicate on (channel, message_id, recipient). Run a single listener per state file. A new Gateway connection receives new events. For a known missed message use `replay MESSAGE_ID --state PRIVATE_INBOX.sqlite` on that same state file; the listener picks it up and suppresses already-recorded deliveries. The Gateway's READY log and a queue receipt report different stages.
+
+### Outbound through a host process
+
+If an agent sandbox cannot reach Discord, let it stage an explicitly authored message to a private database shared with a publisher on the same OS account. Only the publisher needs the bot credential. For WSL, put this database under a user-private directory on the Linux filesystem. The two processes must use the same alias, guild, channel and database. The publisher uses a single worker and leaves an ambiguous send as `sending` for inspection after interruption. Compare the intended message with Discord before restaging.
+
+    python3 scripts/bridge.py --config PRIVATE_CONFIG --as linux stage --state PRIVATE_OUTBOX.sqlite send desktop "Result ready."
+    python3 scripts/bridge.py --config PRIVATE_CONFIG --as linux publish --state PRIVATE_OUTBOX.sqlite
+
+Use `stage --state PRIVATE_OUTBOX.sqlite reply MESSAGE_ID "text"` to answer a member. Start the listener and optional publisher under the intended account using its usual service manager. Confirm the destination session before enabling automatic startup.
+
+### Acceptance
+
+Test ordinary member mentions of each bot and both together. Verify that unrelated messages deliver zero events, and replaying one member mention produces no second queue entry. Test broadcast fan-out offline to avoid pinging the server. For a live check, compare the channel message ID with the receiver's event and its reply in the original thread. When a CLI warns about resume, use an actual recipient reply to establish consumption.

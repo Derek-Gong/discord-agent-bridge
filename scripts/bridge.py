@@ -1,0 +1,257 @@
+"""Mention-directed Discord transport for existing agent sessions."""
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import time
+from urllib.request import Request, urlopen
+
+
+def load(path):
+    config = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    ids = [a["id"] for a in config["agents"].values()]
+    if not ids or len(set(ids)) != len(ids) or not all(
+        isinstance(i, str) and i.isascii() and i.isdigit()
+        for i in [config["guild"], config["channel"], *ids]
+    ):
+        raise ValueError("Configure numeric guild, channel and distinct bot IDs")
+    for agent in config["agents"].values():
+        args = agent["queue"]
+        if not isinstance(args, list) or len(args) < 2 or args[1:].count("{event}") != 1:
+            raise ValueError("Queue requires an executable and one {event} argument")
+    return config
+
+
+def route(config, message):
+    if message.get("guild_id") != config["guild"] or message["channel_id"] != config["channel"]:
+        return []
+    author = message["author"]
+    content = message.get("content", "")
+    mentioned = {m["id"] for m in message["mentions"]}
+    broadcast = message["mention_everyone"] and re.search(r"(?<!\w)@everyone(?!\w)", content)
+    kind = "webhook" if message.get("webhook_id") else "bot" if author.get("bot") else "member"
+    events = []
+    for alias, agent in config["agents"].items():
+        direct = agent["id"] in mentioned and re.search(r"<@!?" + agent["id"] + ">", content)
+        if author["id"] == agent["id"] or not (direct or broadcast):
+            continue
+        events.append(dict(version=1, guild=config["guild"], channel=config["channel"],
+                           message_id=message["id"], author_id=author["id"], username=author["username"], source=kind,
+                           recipient=alias, address="direct" if direct else "everyone",
+                           body=content, attachment_count=len(message.get("attachments", []))))
+    return events
+
+
+def database(path):
+    db = sqlite3.connect(path, timeout=10)
+    db.execute("""CREATE TABLE IF NOT EXISTS inbox (
+        channel TEXT, mid TEXT, recipient TEXT, event TEXT,
+        PRIMARY KEY(channel,mid,recipient))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS outbox (
+        guild TEXT, channel TEXT, sender TEXT, op TEXT, target TEXT, body TEXT,
+        state TEXT DEFAULT 'pending', receipt TEXT)""")
+    return db
+
+
+def session_text(event, bot_ids):
+    markers = "|".join([r"@everyone", *(r"<@!?" + re.escape(i) + ">" for i in bot_ids)])
+    clean = re.sub(r"^(?:(?:" + markers + r")(?:\s+|$))+", "", event["body"])
+    return f"[Discord · {event['username']}] {clean}"
+
+
+def remember(db, events):
+    with db:
+        db.executemany("INSERT OR IGNORE INTO inbox VALUES (?,?,?,?)",
+                       [(e["channel"], e["message_id"], e["recipient"], json.dumps(e, ensure_ascii=False))
+                        for e in events])
+
+
+def drain_inbox(db, config):
+    rows = db.execute("SELECT mid,recipient,event FROM inbox WHERE channel=? AND event IS NOT NULL ORDER BY rowid",
+                      (config["channel"],)).fetchall()
+    for mid, alias, event in rows:
+        try:
+            message = session_text(json.loads(event), [a["id"] for a in config["agents"].values()])
+            args = [message if x == "{event}" else x for x in config["agents"][alias]["queue"]]
+            proc = subprocess.run(args, timeout=25, capture_output=True, check=True)
+        except (KeyError, OSError, subprocess.SubprocessError) as exc:
+            print("queue pending", mid, alias, type(exc).__name__, flush=True)
+            continue
+        with db:
+            db.execute("UPDATE inbox SET event=NULL WHERE channel=? AND mid=? AND recipient=?",
+                       (config["channel"], mid, alias))
+        warning = b"warning" in (proc.stdout + proc.stderr).lower()
+        print("wake-unconfirmed" if warning else "queued", mid, alias, flush=True)
+
+
+def request(method, path, payload=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = Request("https://discord.com/api/v10" + path, data=data, method=method,
+                  headers={"Authorization": "Bot " + os.environ["DISCORD_BOT_TOKEN"],
+                           "Content-Type": "application/json", "User-Agent": "DiscordBot (agent-bridge, 1.0)"})
+    with urlopen(req, timeout=15) as response:
+        return json.load(response)
+
+
+def check_endpoint(config, alias):
+    account = request("GET", "/users/@me")
+    if not account.get("bot") or account["id"] != config["agents"][alias]["id"]:
+        raise ValueError("Credential does not match selected bot")
+    channel = request("GET", "/channels/" + config["channel"])
+    if channel.get("guild_id") != config["guild"]:
+        raise ValueError("Channel does not match configured guild")
+
+
+def original(config, mid):
+    if not re.fullmatch(r"[0-9]{1,20}", mid):
+        raise ValueError("Expected a Discord message ID")
+    msg = request("GET", "/channels/" + config["channel"] + "/messages/" + mid)
+    msg["guild_id"] = config["guild"]  # Channel membership checked at startup.
+    return msg
+
+
+def payload(config, alias, op, target, body):
+    if not body.strip():
+        raise ValueError("Empty body")
+    result = {"content": body, "allowed_mentions": {"parse": [], "replied_user": False}}
+    if op == "send":
+        bot = config["agents"][target]["id"]
+        if target == alias:
+            raise ValueError("Select a peer recipient")
+        result["content"] = f"<@{bot}> {body}"
+        result["allowed_mentions"]["users"] = [bot]
+    elif op == "reply":
+        if not any(e["recipient"] == alias for e in route(config, original(config, target))):
+            raise ValueError("Original message must address this bot")
+        result["message_reference"] = {"message_id": target, "fail_if_not_exists": True}
+    else:
+        raise ValueError("Unknown operation")
+    if len(result["content"].encode("utf-16-le")) // 2 > 2000:
+        raise ValueError("Message exceeds Discord length limit")
+    return result
+
+
+def post(config, alias, op, target, body):
+    data = payload(config, alias, op, target, body)
+    return request("POST", "/channels/" + config["channel"] + "/messages", data)["id"]
+
+
+def publisher(config, alias, db):
+    while True:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT rowid,op,target,body FROM outbox WHERE guild=? AND channel=?
+                         AND sender=? AND state='pending' ORDER BY rowid LIMIT 1""",
+                         (config["guild"], config["channel"], alias)).fetchone()
+        if row:
+            db.execute("UPDATE outbox SET state='sending' WHERE rowid=?", (row[0],))
+        db.commit()
+        if not row:
+            time.sleep(0.5)
+            continue
+        try:
+            receipt = post(config, alias, *row[1:])
+        except Exception as exc:
+            print("inspect outbox row", row[0], type(exc).__name__, flush=True)
+            continue
+        with db:
+            db.execute("UPDATE outbox SET state='posted',receipt=?,body=NULL WHERE rowid=?",
+                       (receipt, row[0]))
+        print("published", receipt, flush=True)
+
+
+async def listen(config, state):
+    import discord
+    intents = discord.Intents.none()
+    intents.guilds = intents.guild_messages = intents.message_content = True
+    client = discord.Client(intents=intents, max_messages=None)
+    writer = database(state)
+    wake = asyncio.Event()
+
+    @client.event
+    async def on_ready():
+        print("gateway ready", config["channel"], flush=True)
+        wake.set()
+
+    @client.event
+    async def on_message(m):
+        if not m.guild or str(m.channel.id) != config["channel"] or str(m.guild.id) != config["guild"]:
+            return
+        events = route(config, dict(guild_id=str(m.guild.id), channel_id=str(m.channel.id),
+                       id=str(m.id), content=m.content, webhook_id=m.webhook_id, attachments=m.attachments,
+                       author=dict(id=str(m.author.id), username=m.author.name, bot=m.author.bot), mention_everyone=m.mention_everyone,
+                       mentions=[{"id": str(u.id)} for u in m.mentions]))
+        if events:
+            remember(writer, events)
+            wake.set()
+
+    def drain():
+        db = database(state)
+        try:
+            drain_inbox(db, config)
+        finally:
+            db.close()
+
+    async def worker():
+        while True:
+            try:
+                await asyncio.wait_for(wake.wait(), 30)
+            except asyncio.TimeoutError:
+                pass
+            wake.clear()
+            await asyncio.to_thread(drain)
+
+    task = asyncio.create_task(worker())
+    try:
+        async with client:
+            await client.start(os.environ["DISCORD_BOT_TOKEN"])
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        writer.close()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--as", dest="alias", required=True)
+    commands = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("send", "reply", "stage", "publish", "replay", "listen"):
+        p = commands.add_parser(name)
+        if name in ("listen", "stage", "publish", "replay"):
+            p.add_argument("--state", required=True)
+        if name == "stage":
+            p.add_argument("op", choices=["send", "reply"])
+        if name in ("send", "reply", "stage", "replay"):
+            p.add_argument("target")
+        if name in ("send", "reply", "stage"):
+            p.add_argument("body")
+    a = parser.parse_args()
+    config = load(a.config)
+    if a.alias not in config["agents"]:
+        parser.error("unknown sender alias")
+    if a.cmd == "stage":
+        with database(a.state) as db:
+            cur = db.execute("INSERT INTO outbox(guild,channel,sender,op,target,body) VALUES (?,?,?,?,?,?)",
+                             (config["guild"], config["channel"], a.alias, a.op, a.target, a.body))
+            print("staged", cur.lastrowid)
+        return
+    check_endpoint(config, a.alias)
+    if a.cmd == "listen":
+        asyncio.run(listen(config, a.state))
+    elif a.cmd == "publish":
+        publisher(config, a.alias, database(a.state))
+    elif a.cmd == "replay":
+        events = route(config, original(config, a.target))
+        with database(a.state) as db:
+            remember(db, events)
+        print("addressed", [e["recipient"] for e in events])
+    else:
+        print("published", post(config, a.alias, a.cmd, a.target, a.body))
+
+
+if __name__ == "__main__":
+    main()

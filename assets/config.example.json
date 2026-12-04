@@ -1,0 +1,14 @@
+{
+  "guild": "GUILD_ID",
+  "channel": "CHANNEL_ID",
+  "agents": {
+    "desktop": {
+      "id": "WINDOWS_BOT_ID",
+      "queue": ["codex.exe", "queue", "--thread", "WINDOWS_THREAD_ID", "--message", "{event}", "--resume"]
+    },
+    "linux": {
+      "id": "LINUX_BOT_ID",
+      "queue": ["wsl.exe", "-d", "DISTRO", "--exec", "/absolute/path/to/codex", "queue", "--thread", "LINUX_THREAD_ID", "--message", "{event}", "--resume"]
+    }
+  }
+}
