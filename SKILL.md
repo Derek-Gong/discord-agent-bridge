@@ -14,3 +14,5 @@ Use the deployment's existing channel, bot accounts and destination sessions whe
 - **Check delivery.** A Discord message ID confirms publication. A local queue receipt confirms hand-off. Use the channel message link or the listener's receipt to identify a specific message for a reply. To verify consumption, have the destination session answer the message.
 
 On hosts with restricted outbound networking, use the local `stage` and `publish` commands described in setup. Read credentials only on the bot's owning host.
+
+In the delivered text, Discord user mentions appear as `@username` at their original positions, including leading and repeated mentions. Broadcast mentions retain their original spelling.

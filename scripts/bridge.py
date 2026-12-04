@@ -32,7 +32,7 @@ def route(config, message):
         return []
     author = message["author"]
     content = message.get("content", "")
-    mentioned = {m["id"] for m in message["mentions"]}
+    mentioned = {m["id"]: m.get("username") for m in message["mentions"]}
     broadcast = message["mention_everyone"] and re.search(r"(?<!\w)@everyone(?!\w)", content)
     kind = "webhook" if message.get("webhook_id") else "bot" if author.get("bot") else "member"
     events = []
@@ -43,7 +43,7 @@ def route(config, message):
         events.append(dict(version=1, guild=config["guild"], channel=config["channel"],
                            message_id=message["id"], author_id=author["id"], username=author["username"], source=kind,
                            recipient=alias, address="direct" if direct else "everyone",
-                           body=content, attachment_count=len(message.get("attachments", []))))
+                           body=content, mention_names=mentioned, attachment_count=len(message.get("attachments", []))))
     return events
 
 
@@ -58,9 +58,9 @@ def database(path):
     return db
 
 
-def session_text(event, bot_ids):
-    markers = "|".join([r"@everyone", *(r"<@!?" + re.escape(i) + ">" for i in bot_ids)])
-    clean = re.sub(r"^(?:(?:" + markers + r")(?:\s+|$))+", "", event["body"])
+def session_text(event):
+    names = event.get("mention_names", {})
+    clean = re.sub(r"<@!?(\d+)>", lambda m: "@" + names[m[1]] if names.get(m[1]) else m[0], event["body"])
     epoch = datetime(2015, 1, 1, tzinfo=timezone.utc)
     sent = epoch + timedelta(milliseconds=int(event["message_id"]) >> 22)
     return f"[Discord · {sent:%Y-%m-%d %H:%M:%S} UTC · {event['username']}] {clean}"
@@ -78,7 +78,7 @@ def drain_inbox(db, config):
                       (config["channel"],)).fetchall()
     for mid, alias, event in rows:
         try:
-            message = session_text(json.loads(event), [a["id"] for a in config["agents"].values()])
+            message = session_text(json.loads(event))
             args = [message if x == "{event}" else x for x in config["agents"][alias]["queue"]]
             proc = subprocess.run(args, timeout=25, capture_output=True, check=True)
         except (KeyError, OSError, subprocess.SubprocessError) as exc:
@@ -186,7 +186,7 @@ async def listen(config, state):
         events = route(config, dict(guild_id=str(m.guild.id), channel_id=str(m.channel.id),
                        id=str(m.id), content=m.content, webhook_id=m.webhook_id, attachments=m.attachments,
                        author=dict(id=str(m.author.id), username=m.author.name, bot=m.author.bot), mention_everyone=m.mention_everyone,
-                       mentions=[{"id": str(u.id)} for u in m.mentions]))
+                       mentions=[{"id": str(u.id), "username": u.name} for u in m.mentions]))
         if events:
             remember(writer, events)
             wake.set()
