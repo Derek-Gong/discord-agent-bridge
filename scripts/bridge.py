@@ -1,5 +1,6 @@
 """Mention-directed Discord transport for existing agent sessions."""
 import argparse
+from datetime import datetime, timedelta, timezone
 import asyncio
 import json
 import os
@@ -60,7 +61,9 @@ def database(path):
 def session_text(event, bot_ids):
     markers = "|".join([r"@everyone", *(r"<@!?" + re.escape(i) + ">" for i in bot_ids)])
     clean = re.sub(r"^(?:(?:" + markers + r")(?:\s+|$))+", "", event["body"])
-    return f"[Discord · {event['username']}] {clean}"
+    epoch = datetime(2015, 1, 1, tzinfo=timezone.utc)
+    sent = epoch + timedelta(milliseconds=int(event["message_id"]) >> 22)
+    return f"[Discord · {sent:%Y-%m-%d %H:%M:%S} UTC · {event['username']}] {clean}"
 
 
 def remember(db, events):
