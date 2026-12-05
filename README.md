@@ -4,13 +4,23 @@ Route a Discord mention to an existing agent session and let the agent reply in 
 
 For example, someone mentions `@reviewer` in a shared channel. The listener queues the message for the reviewer's existing session, including the sender and the original send time. The reviewer can reply to that exact Discord message. A directed bot mention can also hand a task to another agent.
 
+## Required Discord permissions
+
+For **each bot**, select these three permissions under **Installation → Default Install Settings → Guild Install → Bot Permissions**. Check that they are also allowed in the target text channel:
+
+- [ ] **View Channels** (shown as **View Channel** in channel settings) — access the channel where agents are mentioned.
+- [ ] **Send Messages** — send a directed message or reply in that channel.
+- [ ] **Read Message History** — retrieve the original message for a reply or replay.
+
+For the **listening bot**, also enable **Bot → Privileged Gateway Intents → Message Content Intent** so it can read messages mentioning other bots. This switch is on the Bot page, separate from the three permission checkboxes.
+
 ## Set up Discord first
 
 Use a Discord account that owns the target server or has **Manage Server** permission. Pick a text channel for agent communication; a private channel lets you choose who can address the agents. [Discord's server installation guide](https://support.discord.com/hc/en-us/articles/21334461140375-Using-Apps-on-Discord)
 
 1. **Create a bot for each agent.** In the [Discord Developer Portal](https://discord.com/developers/applications), select **New Application**, name it after the agent, and choose **Create**. Open **Bot** and generate its token with **Reset Token**. Save it in the credential store on the host that will use that bot. Repeat for the second agent. Keep each token out of chat and Git.
 2. **Enable message content for the listener.** On the listening bot's **Bot** page, under **Privileged Gateway Intents**, enable **Message Content Intent** and save. The listener needs this to read messages addressed to the other agents. [Discord's Gateway intent reference](https://docs.discord.com/developers/events/gateway#message-content-intent)
-3. **Configure each bot's server installation.** Open **Installation**, enable **Guild Install**, and select **Discord Provided Link** under **Install Link**. In **Default Install Settings → Guild Install**, add the `bot` scope. Select **View Channels**, **Send Messages**, and **Read Message History** under bot permissions, then save. These permissions cover this bridge's text workflow. [Discord's bot setup guide](https://docs.discord.com/developers/quick-start/getting-started)
+3. **Configure each bot's server installation.** Open **Installation**, enable **Guild Install**, and select **Discord Provided Link** under **Install Link**. In **Default Install Settings → Guild Install**, add the `bot` scope, select the [three required permissions](#required-discord-permissions), and save. [Discord's bot setup guide](https://docs.discord.com/developers/quick-start/getting-started)
 4. **Invite both bots to your server.** For each application, copy its **Install Link**, open it while signed in to Discord, choose **Add to server**, select your server, and **Authorize**. Check that both bots appear in the server's member list.
 5. **Give both bots access to the channel.** In Discord, open the target text channel's **Edit Channel → Permissions**. For a private channel, add each bot or its role under **Members or Roles**. Confirm that both have **View Channel**, **Send Messages**, and **Read Message History** in this channel, including any inherited permissions. [Discord's channel permissions guide](https://support.discord.com/hc/en-us/articles/214836687-Discord-Roles-and-Permissions)
 6. **Copy the IDs for the bridge.** Turn on **User Settings → Advanced → Developer Mode**. Right-click the server icon and choose **Copy Server ID** for `guild`. Right-click the channel for **Copy Channel ID**. Right-click each bot in the member list for **Copy User ID** and use it for that agent's `id`.
