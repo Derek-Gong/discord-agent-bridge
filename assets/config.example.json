@@ -3,13 +3,13 @@
   "channel": "CHANNEL_ID",
   "owner_member_id": null,
   "agents": {
-    "desktop": {
-      "id": "WINDOWS_BOT_ID",
-      "queue": ["codex.exe", "queue", "--thread", "WINDOWS_THREAD_ID", "--message", "{event}", "--resume"]
+    "agent-a": {
+      "id": "FIRST_BOT_ID",
+      "queue": ["codex", "queue", "--thread", "FIRST_SESSION_ID", "--message", "{event}", "--resume"]
     },
-    "linux": {
-      "id": "LINUX_BOT_ID",
-      "queue": ["wsl.exe", "-d", "DISTRO", "--exec", "/absolute/path/to/codex", "queue", "--thread", "LINUX_THREAD_ID", "--message", "{event}", "--resume"]
+    "agent-b": {
+      "id": "SECOND_BOT_ID",
+      "queue": ["codex", "queue", "--thread", "SECOND_SESSION_ID", "--message", "{event}", "--resume"]
     }
   }
 }

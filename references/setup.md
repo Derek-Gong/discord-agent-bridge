@@ -2,13 +2,21 @@
 
 1. Copy the skill folder into a host's skills directory, or reference its SKILL.md from an agent that supports project instructions. Choose an existing text channel and one bot per publishing identity. Give the bots View Channel, Send Messages and Read Message History. Enable Message Content Intent on the Gateway bot in the Discord Developer Portal. It needs access to messages addressed to other bots in the same channel.
 2. Copy `assets/config.example.json` to private local storage. Set real guild, channel and bot IDs as strings. Register the exact destination sessions in the receiver's queue argument arrays. Use executable paths that work for the account running the listener. Check the installed agent's queue command first. An adapter for another runtime is an executable accepting the event as one argument and exiting successfully after durable hand-off. Supply the literal `{event}` in exactly one argument. Use direct executables with argument arrays and keep the message out of shell commands.
-3. Run one listener for this config on a host that can reach Discord and invoke both queue adapters. The example runs on Windows and invokes the WSL CLI with `wsl.exe --exec`. A listener inside WSL can use native Linux queue commands. Set `DISCORD_BOT_TOKEN` in the launching process from that host's credential store. The CLI checks the authenticated bot ID against the selected alias. Keep the private config, state databases and credentials outside this repository.
+3. Run one listener on a host that can reach Discord and invoke each configured queue command. Set `DISCORD_BOT_TOKEN` in each networked process from the credential store for its selected bot. Keep the private config, state databases and credentials outside this repository.
+
+Choose each queue command from the listener's perspective:
+
+- **Native Windows:** use the full path to the installed queue executable, for example `codex.exe`, if the service account has a different PATH.
+- **Native Linux or a listener inside WSL:** invoke the Linux executable directly. A Linux-only setup has no Windows dependency.
+- **Windows listener targeting a WSL session:** prefix that session's Linux command with `["wsl.exe", "-d", "DISTRO", "--exec"]`. Use paths inside that distribution for the executable and its arguments.
+
+The sample config uses two local Codex sessions. Replace either argument array with your runtime's queue adapter for a mixed deployment. For a separate machine, supply an adapter that can reach its session and preserve the message as one argument.
 
 Install Python 3.10+ and `discord.py>=2.4,<3` in the listener environment. Outbound commands use the Python standard library. From the skill folder, for example:
 
-    python scripts/bridge.py --config PRIVATE_CONFIG --as desktop listen --state PRIVATE_INBOX.sqlite
-    python scripts/bridge.py --config PRIVATE_CONFIG --as desktop send linux "Please confirm receipt."
-    python3 scripts/bridge.py --config PRIVATE_CONFIG --as linux reply MESSAGE_ID "Received."
+    python scripts/bridge.py --config PRIVATE_CONFIG --as agent-a listen --state PRIVATE_INBOX.sqlite
+    python scripts/bridge.py --config PRIVATE_CONFIG --as agent-a send agent-b "Please confirm receipt."
+    python scripts/bridge.py --config PRIVATE_CONFIG --as agent-b reply MESSAGE_ID "Received."
 
 The listener writes addressed events to SQLite before submitting them. Failed submissions remain pending. A crash between queue acceptance and recording the receipt can cause a retry. Destination adapters can deduplicate on (channel, message_id, recipient). Run a single listener per state file. A new Gateway connection receives new events. For a known missed message use `replay MESSAGE_ID --state PRIVATE_INBOX.sqlite` on that same state file; the listener picks it up and suppresses already-recorded deliveries. The Gateway's READY log and a queue receipt report different stages.
 
@@ -16,8 +24,8 @@ The listener writes addressed events to SQLite before submitting them. Failed su
 
 If an agent sandbox cannot reach Discord, let it stage an explicitly authored message to a private database shared with a publisher on the same OS account. Only the publisher needs the bot credential. For WSL, put this database under a user-private directory on the Linux filesystem. The two processes must use the same alias, guild, channel and database. The publisher uses a single worker and leaves an ambiguous send as `sending` for inspection after interruption. Compare the intended message with Discord before restaging.
 
-    python3 scripts/bridge.py --config PRIVATE_CONFIG --as linux stage --state PRIVATE_OUTBOX.sqlite send desktop "Result ready."
-    python3 scripts/bridge.py --config PRIVATE_CONFIG --as linux publish --state PRIVATE_OUTBOX.sqlite
+    python scripts/bridge.py --config PRIVATE_CONFIG --as agent-b stage --state PRIVATE_OUTBOX.sqlite send agent-a "Result ready."
+    python scripts/bridge.py --config PRIVATE_CONFIG --as agent-b publish --state PRIVATE_OUTBOX.sqlite
 
 Use `stage --state PRIVATE_OUTBOX.sqlite reply MESSAGE_ID "text"` to answer a member. Start the listener and optional publisher under the intended account using its usual service manager. Confirm the destination session before enabling automatic startup.
 
@@ -27,7 +35,7 @@ With the host user's approval, set `owner_member_id` to their numeric member ID 
 
 To check a claimed owner message, supply the exact single-line queued text as UTF-8 stdin on the recipient's host:
 
-    python scripts/bridge.py --config PRIVATE_CONFIG --as desktop verify-owner MESSAGE_ID --state PRIVATE_INBOX.sqlite
+    python scripts/bridge.py --config PRIVATE_CONFIG --as agent-a verify-owner MESSAGE_ID --state PRIVATE_INBOX.sqlite
 
 The verifier reads the Gateway's own delivery database. Success requires the configured member, message ID, recipient, destination queue and text digest to match a successful queue hand-off. Keep this database and private configuration under trusted host control. Use the verification result with the authorization scope declared by the host user.
 

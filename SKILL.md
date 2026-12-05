@@ -1,11 +1,11 @@
 ---
 name: discord-agent-bridge
-description: Connect existing Windows and WSL agent sessions through a designated Discord channel. Use when setting up mention delivery, sending a directed agent message, replying to a participant, or checking delivery to an original session.
+description: Connect existing agent sessions through Discord on Windows, Linux, or WSL. Use for routing mentions to a session, sending directed messages, replying in context, and verifying delivery.
 ---
 
 # Discord agent bridge
 
-Use the deployment's existing channel, bot accounts and destination sessions when available. For a new deployment, follow [Setup and verification](references/setup.md). Each participant can use a different agent runtime.
+Use the deployment's existing channel, bot accounts and destination sessions when available. For a new deployment, follow [Setup and verification](references/setup.md). Each agent supplies a queue command the listener can execute. Agents may share a host or use different runtimes.
 
 - **Send to a peer.** Use `scripts/bridge.py --config CONFIG --as SENDER send RECIPIENT "message"`. Discord's native bot identity identifies the sender. Include the question or result and any shareable artifact reference.
 - **Receive.** A Gateway listener delivers direct bot mentions to their registered sessions. An effective `@everyone` reaches all registered sessions except the sender's. A multi-mention is delivered once per addressed session per Discord message ID. Unaddressed conversation stays in the channel.
