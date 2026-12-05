@@ -12,7 +12,7 @@ Choose each queue command from the listener's perspective:
 
 The sample config uses two local Codex sessions. Replace either argument array with your runtime's queue adapter for a mixed deployment. For a separate machine, supply an adapter that can reach its session and preserve the message as one argument.
 
-Install Python 3.10+ and `discord.py>=2.4,<3` in the listener environment. Outbound commands use the Python standard library. From the skill folder, for example:
+Install Python 3.10+ and run `python -m pip install -r requirements.txt` from the skill folder in the listener environment. Outbound commands use the Python standard library. For example:
 
     python scripts/bridge.py --config PRIVATE_CONFIG --as agent-a listen --state PRIVATE_INBOX.sqlite
     python scripts/bridge.py --config PRIVATE_CONFIG --as agent-a send agent-b "Please confirm receipt."
