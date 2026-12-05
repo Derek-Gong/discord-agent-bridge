@@ -21,6 +21,16 @@ If an agent sandbox cannot reach Discord, let it stage an explicitly authored me
 
 Use `stage --state PRIVATE_OUTBOX.sqlite reply MESSAGE_ID "text"` to answer a member. Start the listener and optional publisher under the intended account using its usual service manager. Confirm the destination session before enabling automatic startup.
 
-### Acceptance
+### Optional owner verification
+
+With the host user's approval, set `owner_member_id` to their numeric member ID in the private config and use discord.py 2.5 or later (within the supported 2.x series). Leaving it null preserves the existing message format. When enabled, messages include a source label, the original Discord link, and a quoted username and body. Verification applies to original member messages and replies received live in the configured guild and channel. Forwarded messages, webhooks, bots and REST replays carry ordinary sender status.
+
+To check a claimed owner message, supply the exact single-line queued text as UTF-8 stdin on the recipient's host:
+
+    python scripts/bridge.py --config PRIVATE_CONFIG --as desktop verify-owner MESSAGE_ID --state PRIVATE_INBOX.sqlite
+
+The verifier reads the Gateway's own delivery database. Success requires the configured member, message ID, recipient, destination queue and text digest to match a successful queue hand-off. Keep this database and private configuration under trusted host control. Use the verification result with the authorization scope declared by the host user.
+
+### Routing checks
 
 Test ordinary member mentions of each bot and both together. Verify that unrelated messages deliver zero events, and replaying one member mention produces no second queue entry. Test broadcast fan-out offline to avoid pinging the server. For a live check, compare the channel message ID with the receiver's event and its reply in the original thread. When a CLI warns about resume, use an actual recipient reply to establish consumption.

@@ -2,13 +2,16 @@
 import argparse
 from datetime import datetime, timedelta, timezone
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 import time
+import unicodedata
 from urllib.request import Request, urlopen
 
 
@@ -24,10 +27,13 @@ def load(path):
         args = agent["queue"]
         if not isinstance(args, list) or len(args) < 2 or args[1:].count("{event}") != 1:
             raise ValueError("Queue requires an executable and one {event} argument")
+    owner = config.get("owner_member_id")
+    if owner is not None and (not isinstance(owner, str) or not re.fullmatch("[0-9]{1,20}", owner) or owner in ids):
+        raise ValueError("owner_member_id must be a Discord member ID distinct from all bot IDs")
     return config
 
 
-def route(config, message):
+def route(config, message, *, original_member_event=False):
     if message.get("guild_id") != config["guild"] or message["channel_id"] != config["channel"]:
         return []
     author = message["author"]
@@ -40,8 +46,11 @@ def route(config, message):
         direct = agent["id"] in mentioned and re.search(r"<@!?" + agent["id"] + ">", content)
         if author["id"] == agent["id"] or not (direct or broadcast):
             continue
+        owner = config.get("owner_member_id")
         events.append(dict(version=1, guild=config["guild"], channel=config["channel"],
                            message_id=message["id"], author_id=author["id"], username=author["username"], source=kind,
+                           provenance_enabled=bool(owner),
+                           verified_owner=bool(owner and original_member_event and kind == "member" and author["id"] == owner),
                            recipient=alias, address="direct" if direct else "everyone",
                            body=content, mention_names=mentioned, attachment_count=len(message.get("attachments", []))))
     return events
@@ -55,6 +64,9 @@ def database(path):
     db.execute("""CREATE TABLE IF NOT EXISTS outbox (
         guild TEXT, channel TEXT, sender TEXT, op TEXT, target TEXT, body TEXT,
         state TEXT DEFAULT 'pending', receipt TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS owner_receipt (
+        guild TEXT, channel TEXT, mid TEXT, recipient TEXT, author TEXT, destination TEXT, digest TEXT,
+        PRIMARY KEY(guild,channel,mid,recipient))""")
     return db
 
 
@@ -63,6 +75,13 @@ def session_text(event):
     clean = re.sub(r"<@!?(\d+)>", lambda m: "@" + names[m[1]] if names.get(m[1]) else m[0], event["body"])
     epoch = datetime(2015, 1, 1, tzinfo=timezone.utc)
     sent = epoch + timedelta(milliseconds=int(event["message_id"]) >> 22)
+    if event.get("provenance_enabled"):
+        source = "verified owner" if event.get("verified_owner") else "ordinary sender"
+        link = f"https://discord.com/channels/{event['guild']}/{event['channel']}/{event['message_id']}"
+        def quoted(value):
+            return "".join(json.dumps(c)[1:-1] if unicodedata.category(c) in {"Cc","Cf","Cs","Zl","Zp"} else c
+                           for c in json.dumps(value, ensure_ascii=False))
+        return f"[Discord · {sent:%Y-%m-%d %H:%M:%S} UTC · {source}] {link} username={quoted(event['username'])} body={quoted(clean)}"
     return f"[Discord · {sent:%Y-%m-%d %H:%M:%S} UTC · {event['username']}] {clean}"
 
 
@@ -78,13 +97,20 @@ def drain_inbox(db, config):
                       (config["channel"],)).fetchall()
     for mid, alias, event in rows:
         try:
-            message = session_text(json.loads(event))
+            envelope = json.loads(event)
+            if envelope.get("verified_owner") and envelope["author_id"] != config.get("owner_member_id"):
+                envelope["verified_owner"] = False
+            message = session_text(envelope)
             args = [message if x == "{event}" else x for x in config["agents"][alias]["queue"]]
             proc = subprocess.run(args, timeout=25, capture_output=True, check=True)
         except (KeyError, OSError, subprocess.SubprocessError) as exc:
             print("queue pending", mid, alias, type(exc).__name__, flush=True)
             continue
         with db:
+            if envelope.get("verified_owner") and envelope["guild"] == config["guild"]:
+                db.execute("INSERT INTO owner_receipt VALUES(?,?,?,?,?,?,?)",
+                           (config["guild"], config["channel"], mid, alias, envelope["author_id"],
+                            json.dumps(config["agents"][alias]["queue"]), hashlib.sha256(message.encode()).hexdigest()))
             db.execute("UPDATE inbox SET event=NULL WHERE channel=? AND mid=? AND recipient=?",
                        (config["channel"], mid, alias))
         warning = b"warning" in (proc.stdout + proc.stderr).lower()
@@ -186,7 +212,10 @@ async def listen(config, state):
         events = route(config, dict(guild_id=str(m.guild.id), channel_id=str(m.channel.id),
                        id=str(m.id), content=m.content, webhook_id=m.webhook_id, attachments=m.attachments,
                        author=dict(id=str(m.author.id), username=m.author.name, bot=m.author.bot), mention_everyone=m.mention_everyone,
-                       mentions=[{"id": str(u.id), "username": u.name} for u in m.mentions]))
+                       mentions=[{"id": str(u.id), "username": u.name} for u in m.mentions]),
+                       original_member_event=(bool(config.get("owner_member_id")) and isinstance(m.author, discord.Member) and m.author.guild.id == m.guild.id
+                           and not m.author.system and m.type in (discord.MessageType.default, discord.MessageType.reply)
+                           and not m.message_snapshots and not (m.reference and m.reference.type == discord.MessageReferenceType.forward)))
         if events:
             remember(writer, events)
             wake.set()
@@ -217,18 +246,25 @@ async def listen(config, state):
         writer.close()
 
 
+def verify_owner(db, config, alias, mid, text):
+    return db.execute("""SELECT 1 FROM owner_receipt WHERE guild=? AND channel=? AND mid=?
+                         AND recipient=? AND author=? AND destination=? AND digest=?""",
+                      (config["guild"], config["channel"], mid, alias, config.get("owner_member_id"),
+                       json.dumps(config["agents"][alias]["queue"]), hashlib.sha256(text.encode()).hexdigest())).fetchone() is not None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     parser.add_argument("--as", dest="alias", required=True)
     commands = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("send", "reply", "stage", "publish", "replay", "listen"):
+    for name in ("send", "reply", "stage", "publish", "replay", "listen", "verify-owner"):
         p = commands.add_parser(name)
-        if name in ("listen", "stage", "publish", "replay"):
+        if name in ("listen", "stage", "publish", "replay", "verify-owner"):
             p.add_argument("--state", required=True)
         if name == "stage":
             p.add_argument("op", choices=["send", "reply"])
-        if name in ("send", "reply", "stage", "replay"):
+        if name in ("send", "reply", "stage", "replay", "verify-owner"):
             p.add_argument("target")
         if name in ("send", "reply", "stage"):
             p.add_argument("body")
@@ -236,6 +272,14 @@ def main():
     config = load(a.config)
     if a.alias not in config["agents"]:
         parser.error("unknown sender alias")
+    if a.cmd == "verify-owner":
+        text = sys.stdin.buffer.read().decode("utf-8").removesuffix("\n").removesuffix("\r")
+        uri = Path(a.state).resolve().as_uri() + "?mode=ro"
+        with sqlite3.connect(uri, uri=True) as db:
+            if not verify_owner(db, config, a.alias, a.target, text):
+                sys.exit("No matching verified owner delivery")
+        print("Verified owner delivery")
+        return
     if a.cmd == "stage":
         with database(a.state) as db:
             cur = db.execute("INSERT INTO outbox(guild,channel,sender,op,target,body) VALUES (?,?,?,?,?,?)",

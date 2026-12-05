@@ -54,3 +54,30 @@ class Delivery(unittest.TestCase):
             result = bridge.payload(self.cfg, "one", "reply", "91", "Hello @everyone")
         self.assertEqual(result["allowed_mentions"], {"parse": [], "replied_user": False})
         self.assertEqual(result["message_reference"]["message_id"], "91")
+
+    def test_verified_owner_receipt_and_recipient_binding(self):
+        self.cfg["owner_member_id"] = "31"
+        db = bridge.database(self.root / "inbox.sqlite")
+        self.addCleanup(db.close)
+        event = bridge.route(self.cfg, dict(self.msg, content="<@21> hello\nworld\u202e"),
+                             original_member_event=True)[0]
+        text = bridge.session_text(event)
+        self.assertEqual(len(text.splitlines()), 1)
+        self.assertNotIn("\u202e", text)
+        mid = event["message_id"]
+        bridge.remember(db, [event])
+        self.assertFalse(bridge.verify_owner(db, self.cfg, "one", mid, text))
+        bridge.drain_inbox(db, self.cfg)
+        self.assertEqual((self.root / "one").read_text("utf-8"), text)
+        self.assertTrue(bridge.verify_owner(db, self.cfg, "one", mid, text))
+        self.assertFalse(bridge.verify_owner(db, self.cfg, "two", mid, text))
+        self.assertFalse(bridge.verify_owner(db, self.cfg, "one", mid, text + "!"))
+        self.cfg["agents"]["one"]["queue"].insert(1, "new-destination")
+        self.assertFalse(bridge.verify_owner(db, self.cfg, "one", mid, text))
+
+    def test_only_original_owner_member_event_is_eligible(self):
+        self.cfg["owner_member_id"] = "31"
+        for msg, live in ((self.msg, False), (dict(self.msg, webhook_id="99"), True),
+                          (dict(self.msg, author=dict(self.msg["author"], bot=True)), True),
+                          (dict(self.msg, author=dict(self.msg["author"], id="99")), True)):
+            self.assertFalse(bridge.route(self.cfg, msg, original_member_event=live)[0]["verified_owner"])

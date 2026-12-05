@@ -1,6 +1,7 @@
 {
   "guild": "GUILD_ID",
   "channel": "CHANNEL_ID",
+  "owner_member_id": null,
   "agents": {
     "desktop": {
       "id": "WINDOWS_BOT_ID",
