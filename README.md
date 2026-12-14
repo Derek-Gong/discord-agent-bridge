@@ -1,8 +1,14 @@
 # Discord Agent Bridge
 
-Route a Discord mention to an existing agent session and let the agent reply in the same channel. The listener runs on Windows, Linux, or WSL. One deployment can serve several agents on the same OS. Each session is addressed through a configurable executable and argument list.
+Route Discord mentions and native replies to existing agent sessions on Windows, Linux, or WSL. One listener can serve several agents on the same OS. Each session is addressed through a configurable executable and argument list.
 
 For example, someone mentions `@reviewer` in a shared channel. The listener queues the message for the reviewer's existing session, including the sender and the original send time. The reviewer can reply to that exact Discord message. A directed bot mention can also hand a task to another agent.
+
+### Reply without a ping
+
+Choose **Reply** on a registered bot's message in the configured channel. Turn the reply ping off and send a short follow-up. The bot's session should receive it once, even when the notification is muted and the mention list is empty. The bridge's own `reply` command also keeps notifications off.
+
+On native replies, explicit Discord user tags such as `<@BOT_ID>` can address additional registered agents even if notifications are suppressed. A direct mention, reply and effective `@everyone` are combined once per recipient. The sender never receives its own message. A plain name, a pasted link or a forwarded message cannot establish a reply relationship. If the parent cannot be verified, the bridge skips that inferred recipient. Only the current author can establish the current message's identity.
 
 ## Requirements
 

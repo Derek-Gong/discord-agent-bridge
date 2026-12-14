@@ -1,4 +1,4 @@
-"""Mention-directed Discord transport for existing agent sessions."""
+"""Mention- and reply-directed Discord transport for existing agent sessions."""
 import argparse
 from datetime import datetime, timedelta, timezone
 import asyncio
@@ -13,6 +13,9 @@ import sys
 import time
 import unicodedata
 from urllib.request import Request, urlopen
+from urllib.error import URLError
+
+from reply_target import gateway_reference, parent_id, reply_author
 
 
 def load(path):
@@ -41,18 +44,25 @@ def route(config, message, *, original_member_event=False):
     mentioned = {m["id"]: m.get("username") for m in message["mentions"]}
     broadcast = message["mention_everyone"] and re.search(r"(?<!\w)@everyone(?!\w)", content)
     kind = "webhook" if message.get("webhook_id") else "bot" if author.get("bot") else "member"
+    target = reply_author(message, config["guild"], config["channel"])
+    native_reply = bool(parent_id(message, config["guild"], config["channel"]))
+    names = mentioned.copy()
+    if native_reply:
+        for alias, agent in config["agents"].items():
+            names.setdefault(agent["id"], agent.get("username") or alias)
     events = []
     for alias, agent in config["agents"].items():
-        direct = agent["id"] in mentioned and re.search(r"<@!?" + agent["id"] + ">", content)
-        if author["id"] == agent["id"] or not (direct or broadcast):
+        direct = (agent["id"] in mentioned or native_reply) and re.search(r"<@!?" + agent["id"] + ">", content)
+        reply = target == agent["id"]
+        if author["id"] == agent["id"] or not (direct or reply or broadcast):
             continue
         owner = config.get("owner_member_id")
         events.append(dict(version=1, guild=config["guild"], channel=config["channel"],
                            message_id=message["id"], author_id=author["id"], username=author["username"], source=kind,
                            provenance_enabled=bool(owner),
                            verified_owner=bool(owner and original_member_event and kind == "member" and author["id"] == owner),
-                           recipient=alias, address="direct" if direct else "everyone",
-                           body=content, mention_names=mentioned, attachment_count=len(message.get("attachments", []))))
+                           recipient=alias, address="direct" if direct else "reply" if reply else "everyone",
+                           body=content, mention_names=names, attachment_count=len(message.get("attachments", []))))
     return events
 
 
@@ -138,8 +148,17 @@ def check_endpoint(config, alias):
 def original(config, mid):
     if not re.fullmatch(r"[0-9]{1,20}", mid):
         raise ValueError("Expected a Discord message ID")
-    msg = request("GET", "/channels/" + config["channel"] + "/messages/" + mid)
-    msg["guild_id"] = config["guild"]  # Channel membership checked at startup.
+    base = "/channels/" + config["channel"] + "/messages/"
+    msg = request("GET", base + mid)
+    if msg.get("id") != mid or msg.get("channel_id") != config["channel"]:
+        raise ValueError("Unexpected original message")
+    msg.setdefault("guild_id", config["guild"])  # Channel membership checked at startup.
+    ref = parent_id(msg, config["guild"], config["channel"])
+    if ref and "referenced_message" not in msg:
+        try:
+            msg["referenced_message"] = request("GET", base + ref)
+        except (URLError, OSError, TimeoutError):
+            pass  # Explicit mentions can still be delivered.
     return msg
 
 
@@ -209,7 +228,8 @@ async def listen(config, state):
     async def on_message(m):
         if not m.guild or str(m.channel.id) != config["channel"] or str(m.guild.id) != config["guild"]:
             return
-        events = route(config, dict(guild_id=str(m.guild.id), channel_id=str(m.channel.id),
+        reference = await gateway_reference(m, config["guild"], config["channel"])
+        events = route(config, dict(guild_id=str(m.guild.id), channel_id=str(m.channel.id), **reference,
                        id=str(m.id), content=m.content, webhook_id=m.webhook_id, attachments=m.attachments,
                        author=dict(id=str(m.author.id), username=m.author.name, bot=m.author.bot), mention_everyone=m.mention_everyone,
                        mentions=[{"id": str(u.id), "username": u.name} for u in m.mentions]),

@@ -42,3 +42,5 @@ The verifier reads the Gateway's own delivery database. Success requires the con
 ### Routing checks
 
 Test ordinary member mentions of each bot and both together. Verify that unrelated messages deliver zero events, and replaying one member mention produces no second queue entry. Test broadcast fan-out offline to avoid pinging the server. For a live check, compare the channel message ID with the receiver's event and its reply in the original thread. When a CLI warns about resume, use an actual recipient reply to establish consumption.
+
+Test a native reply with the Discord ping disabled and no bot tags. Confirm only the authoring bot receives the reply. Reply again and explicitly tag a second bot. Each registered recipient should see the new message once. A suppressed tag without a resolved name uses the configured agent username or alias for display. The bridge checks the immediate parent in the same channel. When a parent is omitted, the listener can fetch that single message with Read Message History. A deleted or inaccessible parent provides no inferred address. The listener does not copy the parent body or its authorization into the reply.

@@ -2,6 +2,9 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from pathlib import Path
 from unittest.mock import patch
 
@@ -54,6 +57,97 @@ class Delivery(unittest.TestCase):
             result = bridge.payload(self.cfg, "one", "reply", "91", "Hello @everyone")
         self.assertEqual(result["allowed_mentions"], {"parse": [], "replied_user": False})
         self.assertEqual(result["message_reference"]["message_id"], "91")
+
+    def reply(self, **overrides):
+        m = dict(self.msg, type=19, content="quiet reply", mentions=[],
+                 message_reference={"channel_id":"12","message_id":"90"},
+                 referenced_message={"id":"90","channel_id":"12","author":{"id":"21","bot":True}})
+        return dict(m, **overrides)
+
+    def test_reply_without_ping_and_reply_back(self):
+        for mentions in ([], [{"id":"21","username":"first.bot"}]):
+            m = self.reply(mentions=mentions)
+            e, = bridge.route(self.cfg, m)
+            self.assertEqual((e["recipient"], e["address"], e["message_id"]), ("one","reply",m["id"]))
+            self.assertEqual(bridge.session_text(e), "[Discord · 2015-01-02 00:00:01 UTC · speaker] quiet reply")
+            with patch.object(bridge,"request",return_value=m):
+                result = bridge.payload(self.cfg, "one", "reply", m["id"], "OK")
+                self.assertFalse(result["allowed_mentions"]["replied_user"])
+                with self.assertRaises(ValueError):
+                    bridge.payload(self.cfg, "two", "reply", m["id"], "OK")
+
+    def test_target_union_excludes_self_and_deduplicates(self):
+        for m in (self.reply(content="<@21> <@22>",mentions=self.msg["mentions"]),
+                  self.reply(content="@everyone",mention_everyone=True),
+                  self.reply(content="<@22>",mentions=[{"id":"22"}])):
+            self.assertEqual([e["recipient"] for e in bridge.route(self.cfg, m)],["one","two"])
+        self.assertFalse(bridge.route(self.cfg, self.reply(author={"id":"21","username":"self","bot":True})))
+        with sqlite3.connect(":memory:") as db:
+            db.execute("CREATE TABLE inbox (channel,mid,recipient,event, PRIMARY KEY(channel,mid,recipient))")
+            for _ in range(2):
+                bridge.remember(db,bridge.route(self.cfg,m))
+            self.assertEqual(db.execute("SELECT count(*) FROM inbox").fetchone()[0],2)
+
+    def test_parent_cannot_grant_owner_authority(self):
+        self.cfg["owner_member_id"]="31"
+        self.assertTrue(bridge.route(self.cfg,self.reply(),original_member_event=True)[0]["verified_owner"])
+        self.assertFalse(bridge.route(self.cfg,self.reply())[0]["verified_owner"])
+        bot=self.reply(author={"id":"22","username":"sender","bot":True})
+        self.assertFalse(bridge.route(self.cfg,bot,original_member_event=True)[0]["verified_owner"])
+
+    def test_only_same_channel_native_parent(self):
+        m=self.reply()
+        p=m["referenced_message"]
+        ref=m["message_reference"]
+        for override in ({"type":0},{"message_snapshots":[{}]},{"message_reference":dict(ref,type=1)},
+                         {"message_reference":dict(ref,channel_id="13")},
+                         {"message_reference":dict(ref,guild_id="10")},{"referenced_message":None},
+                         *({"referenced_message":dict(p,**bad)} for bad in
+                           (dict(id="19"),dict(webhook_id="8"),dict(guild_id="13"),dict(channel_id="13"),
+                            dict(author={"id":"21","bot":False}),dict(author={"id":"31","bot":True})))):
+            self.assertFalse(bridge.route(self.cfg,self.reply(**override)))
+        explicit=self.reply(referenced_message=None,content="<@22>",mentions=[{"id":"22"}])
+        self.assertEqual([e["recipient"] for e in bridge.route(self.cfg,explicit)],["two"])
+
+    def test_rest_missing_parent_fetches_once_but_deleted_does_not(self):
+        msg = self.reply()
+        p = msg.pop("referenced_message")
+        with patch.object(bridge,"request",side_effect=[dict(msg),p]) as get:
+            self.assertEqual(bridge.route(self.cfg,bridge.original(self.cfg,msg["id"]))[0]["recipient"],"one")
+            self.assertEqual(get.call_count,2)
+        with patch.object(bridge,"request",return_value=dict(msg,referenced_message=None)) as get:
+            self.assertFalse(bridge.route(self.cfg,bridge.original(self.cfg,msg["id"])))
+            self.assertEqual(get.call_count,1)
+
+    def test_live_reference_resolution_and_missing_parent(self):
+        ns=SimpleNamespace
+        guild=ns(id=11)
+        channel=ns(id=12,fetch_message=AsyncMock())
+        p=ns(id=90,channel=channel,guild=guild,webhook_id=None,author=ns(id=21,bot=True))
+        ref=ns(channel_id=12,message_id=90,guild_id=11,type=ns(value=0),resolved=p)
+        live=ns(reference=ref,guild=guild,channel=channel,type=ns(value=19),message_snapshots=[],id=91)
+        read=lambda:asyncio.run(bridge.gateway_reference(live,"11","12"))
+        expected=read()
+        self.assertEqual(bridge.route(self.cfg,dict(self.msg,mentions=[],content="Hi",**expected))[0]["recipient"],"one")
+        channel.fetch_message.assert_not_called()
+        ref.resolved=None
+        channel.fetch_message.return_value=p
+        self.assertEqual(read(),expected)
+        channel.fetch_message.assert_awaited_once_with(90)
+        channel.fetch_message.side_effect=TimeoutError
+        self.assertNotIn("referenced_message",read())
+        ref.channel_id=77
+        self.assertEqual(read(),{})
+        self.assertEqual(channel.fetch_message.await_count,2)
+
+    def test_quiet_reply_names_second_agent(self):
+        self.cfg["agents"]["two"]["username"]="second.bot"
+        msg=self.reply(content="<@!22> please check")
+        result=bridge.route(self.cfg,msg)
+        self.assertEqual([e["recipient"] for e in result],["one","two"])
+        self.assertIn("@second.bot please check",bridge.session_text(result[1]))
+        self.assertFalse(bridge.route(self.cfg,dict(msg,type=0,referenced_message=None)))
+        self.assertFalse(bridge.route(self.cfg,dict(msg,message_reference=dict(channel_id="88",message_id="90"))))
 
     def test_verified_owner_receipt_and_recipient_binding(self):
         self.cfg["owner_member_id"] = "31"
